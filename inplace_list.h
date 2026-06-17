@@ -162,12 +162,12 @@ namespace Yc
     }
 
     template<class T, size_t N>
-    class inplace_list
+    class alignas(details::inplace_list_node_t<T, details::fit_int_t<N>>) inplace_list
     {
         using offset_type = details::fit_int_t<N>;
         using node_type = details::inplace_list_node_t<T, offset_type>;
         using node_base_type = details::inplace_list_node_base_t<offset_type>;
-        alignas(node_type) unsigned char inner[N * sizeof(node_type) + sizeof(node_base_type)]{};
+        unsigned char inner[N * sizeof(node_type) + sizeof(node_base_type)]{};
         offset_type free_index{};
         std::make_signed_t<offset_type> sz{};
         node_base_type* nth_node(size_t n)noexcept
@@ -248,6 +248,8 @@ namespace Yc
     public:
         using iterator = details::inplace_list_iterator<T, offset_type>;
         using const_iterator = details::inplace_list_const_iterator<T, offset_type>;
+        using reverse_iterator = std::reverse_iterator<iterator>;
+        using const_reverse_iterator = std::reverse_iterator<const_iterator>;
         using value_type = T;
         using const_value_type = const T;
         using reference = T&;
@@ -263,10 +265,59 @@ namespace Yc
             sz{other.sz}, free_index{other.free_index}
         {
             std::copy(other.inner, other.inner + sizeof(other.inner), inner);
-            if constexpr (!std::is_trivially_constructible_v<T>)
+            if constexpr (!std::is_trivially_copy_constructible_v<T>)
             {
                 std::uninitialized_copy(other.begin(), other.end(), begin());
             }
+        }
+        inplace_list(inplace_list&& other)noexcept(std::is_nothrow_move_constructible_v<T>) :
+            sz{ other.sz }, free_index{ other.free_index }
+        {
+            std::copy(other.inner, other.inner + sizeof(other.inner), inner);
+            if constexpr (!std::is_trivially_move_constructible_v<T>)
+            {
+                std::uninitialized_move(other.begin(), other.end(), begin());
+            }
+        }
+        inplace_list(size_t n, const_reference t) : inplace_list()
+        {
+            if (n > N)
+            {
+                throw std::bad_alloc{};
+            }
+            for (size_t i{}; i < n; ++i)
+            {
+                push_back(t);
+            }
+        }
+        template<std::input_iterator InputIt>
+        inplace_list(InputIt first, InputIt last) : inplace_list()
+        {
+            if constexpr (std::random_access_iterator<InputIt>)
+            {
+                if (static_cast<size_t>(last - first) > N)
+                {
+                    throw std::bad_alloc{};
+                }
+            }
+            for (; first != last; ++first)
+            {
+                emplace_back(*first);
+            }
+        }
+        inplace_list(std::initializer_list<T> il) : inplace_list()
+        {
+            if (il.size() > N)
+            {
+                throw std::bad_alloc{};
+            }
+            for (auto& v : il)
+            {
+                push_back(v);
+            }
+        }
+        inplace_list(std::from_range_t, std::ranges::input_range auto&& rg) : inplace_list(std::ranges::begin(rg), std::ranges::end(rg))
+        {
         }
         inplace_list& operator=(const inplace_list& other)
             noexcept(std::is_nothrow_copy_constructible_v<T> && std::is_nothrow_copy_assignable_v<T>)
@@ -284,17 +335,47 @@ namespace Yc
             }
             else
             {
-                std::destroy(ret.out, end());
-                sz = other.sz;
-                const_iterator last = ret.out;
-                --last;
-                node_base_type* l = last.cur;
-                const_iterator flast = end();
-                --flast;
-                node_base_type* fl = flast.cur;
-                connect_node(l, dummy_node());
-                fl->next_offset = free_index - index_of_node(fl);
-                free_index = index_of_node(ret.out.cur);
+                erase(ret.out, end());
+            }
+            return *this;
+        }
+        inplace_list& operator=(inplace_list&& other)
+            noexcept(std::is_nothrow_move_constructible_v<T>&& std::is_nothrow_move_assignable_v<T>)
+        {
+            if (other.empty())
+            {
+                clear();
+                return *this;
+            }
+            size_t len = std::min(size(), other.size());
+            auto ret = std::ranges::copy_n(std::make_move_iterator(other.begin()), len, begin());
+            if (size() <= other.size())
+            {
+                std::move(ret.in.base(), other.end(), std::back_inserter(*this));
+            }
+            else
+            {
+                erase(ret.out, end());
+            }
+            return *this;
+        }
+        inplace_list& operator=(std::initializer_list<T> il)
+        {
+            if (il.size() > N)
+            {
+                throw std::bad_alloc{};
+            }
+            size_t common = std::min(size(), il.size());
+            auto il_it = il.begin();
+            auto lst_it = begin();
+            for (size_t i{}; i < common; ++i, ++il_it, ++lst_it)
+            {
+                *lst_it = *il_it;
+            }
+            erase(lst_it, end());
+            for (; il_it != il.end(); ++il_it)
+            {
+                push_back(*il_it);
             }
             return *this;
         }
@@ -334,6 +415,30 @@ namespace Yc
             ++ret;
             return ret;
         }
+        reverse_iterator rbegin()noexcept
+        {
+            return std::make_reverse_iterator(end());
+        }
+        const_reverse_iterator rbegin()const noexcept
+        {
+            return std::make_reverse_iterator(end());
+        }
+        const_reverse_iterator crbegin()const noexcept
+        {
+            return std::make_reverse_iterator(cend());
+        }
+        reverse_iterator rend()noexcept
+        {
+            return std::make_reverse_iterator(begin());
+        }
+        const_reverse_iterator rend()const noexcept
+        {
+            return std::make_reverse_iterator(begin());
+        }
+        const_reverse_iterator crend()const noexcept
+        {
+            return std::make_reverse_iterator(cbegin());
+        }
         size_t size()const noexcept
         {
             return sz;
@@ -341,6 +446,10 @@ namespace Yc
         bool empty()const noexcept
         {
             return sz == 0;
+        }
+        static constexpr size_t max_size()noexcept
+        {
+            return N;
         }
         reference front()noexcept
         {
@@ -384,6 +493,122 @@ namespace Yc
         iterator insert(const_iterator it, T&& value)
         {
             return emplace(it, std::move(value));
+        }
+        iterator insert(const_iterator it, size_t n, const T& value)
+        {
+            if (n == 0)
+            {
+                iterator ret{};
+                ret.cur = it.cur;
+                return ret;
+            }
+            if (sz + n > N)
+            {
+                throw std::bad_alloc{};
+            }
+            auto ret = emplace(it, value);
+            for (size_t i = 1; i < n; ++i)
+            {
+                emplace(it, value);
+            }
+            return ret;
+        }
+        template<std::input_iterator InputIt>
+        iterator insert(const_iterator it, InputIt first, InputIt last)
+        {
+            if constexpr (std::random_access_iterator<InputIt>)
+            {
+                if (static_cast<size_t>(last - first) + sz > N)
+                {
+                    throw std::bad_alloc{};
+                }
+            }
+            size_t inserted = 0;
+            iterator ret{};
+            ret.cur = it.cur;
+            struct guard
+            {
+                inplace_list* self;
+                iterator& first_ins;
+                const_iterator pos;
+                size_t& count;
+                ~guard()
+                {
+                    if (count > 0)
+                    {
+                        self->erase(first_ins, pos);
+                    }
+                }
+            } g{this, ret, it, inserted};
+            for (; first != last; ++first)
+            {
+                if (inserted == 0)
+                {
+                    ret = emplace(it, *first);
+                }
+                else
+                {
+                    emplace(it, *first);
+                }
+                ++inserted;
+            }
+            inserted = 0;
+            return ret;
+        }
+        iterator insert(const_iterator it, std::initializer_list<T> il)
+        {
+            return insert(it, il.begin(), il.end());
+        }
+        iterator insert_range(const_iterator it, std::ranges::input_range auto&& rg)
+        {
+            return insert(it, std::ranges::begin(rg), std::ranges::end(rg));
+        }
+        void assign(size_t n, const T& value)
+        {
+            if (n > N)
+            {
+                throw std::bad_alloc{};
+            }
+            size_t common = std::min(size(), n);
+            auto it = begin();
+            for (size_t i = 0; i < common; ++i, ++it)
+            {
+                *it = value;
+            }
+            erase(it, end());
+            for (size_t i = common; i < n; ++i)
+            {
+                emplace_back(value);
+            }
+        }
+        template<std::input_iterator InputIt>
+        void assign(InputIt first, InputIt last)
+        {
+            if constexpr (std::random_access_iterator<InputIt>)
+            {
+                if (static_cast<size_t>(last - first) > N)
+                {
+                    throw std::bad_alloc{};
+                }
+            }
+            auto it = begin();
+            for (; it != end() && first != last; ++it, ++first)
+            {
+                *it = *first;
+            }
+            erase(it, end());
+            for (; first != last; ++first)
+            {
+                emplace_back(*first);
+            }
+        }
+        void assign(std::initializer_list<T> il)
+        {
+            assign(il.begin(), il.end());
+        }
+        void assign_range(std::ranges::input_range auto&& rg)
+        {
+            assign(std::ranges::begin(rg), std::ranges::end(rg));
         }
         reference push_back(const T& value)
         {
@@ -528,22 +753,36 @@ namespace Yc
             ret.cur = next.cur;
             return ret;
         }
+        iterator erase(const_iterator first, const_iterator last)noexcept
+        {
+            if (first == last)
+            {
+                iterator ret{};
+                ret.cur = last.cur;
+                return ret;
+            }
+            size_t count = 0;
+            node_base_type* first_erased = first.cur;
+            for (auto it = first; it != last; ++it)
+            {
+                std::destroy_at(((node_type*)it.cur)->data());
+                ++count;
+            }
+            const_iterator before = first;
+            --before;
+            const_iterator last_erased = last;
+            --last_erased;
+            connect_node(before.cur, last.cur);
+            last_erased.cur->next_offset = free_index - index_of_node(last_erased.cur);
+            free_index = index_of_node(first_erased);
+            sz -= (decltype(sz))count;
+            iterator ret{};
+            ret.cur = last.cur;
+            return ret;
+        }
         void clear()noexcept
         {
-            if (empty())
-            {
-                return;
-            }
-            std::destroy(begin(), end());
-            sz = 0;
-            const_iterator last = end();
-            --last;
-            const_iterator first = begin();
-            node_base_type* l = last.cur;
-            l->next_offset = free_index - index_of_node(l);
-            free_index = index_of_node(first.cur);
-            dummy_node()->next_offset = 0;
-            dummy_node()->prev_offset = 0;
+            erase(begin(), end());
         }
         ~inplace_list()
         {
